@@ -16,8 +16,12 @@ jobs:
         with:
           python-version: '3.13'
       - run: python -m unittest discover -v
-      - run: python demo.py --transcript buildscope-demo.txt
+      - run: python demo.py --transcript buildscope-demo.txt --report buildscope-trace.json
+      - run: python benchmark.py --output buildscope-benchmark.json
       - uses: actions/upload-artifact@v4
         with:
           name: buildscope-demo-${{ matrix.os }}
-          path: buildscope-demo.txt
+          path: |
+            buildscope-demo.txt
+            buildscope-trace.json
+            buildscope-benchmark.json

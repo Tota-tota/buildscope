@@ -61,7 +61,7 @@ def report_path(path, config, root, tasks):
     for task in tasks.values():
         for item in task.inputs + task.outputs:
             used = workspace_path(root, item).resolve()
-            if target == used or target.is_relative_to(used):
+            if target == used or target.is_relative_to(used) or used.is_relative_to(target):
                 raise ConfigError('Report path overlaps a declared input or output')
     return target
 

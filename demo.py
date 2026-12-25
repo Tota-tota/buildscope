@@ -15,6 +15,7 @@ FIXTURE = ('buildscope.toml', 'build.py', 'catalog.txt', 'prices.txt')
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--transcript', type=Path)
+    parser.add_argument('--report', type=Path, help='save timings from the cold build')
     args = parser.parse_args()
     transcript = []
 
@@ -39,7 +40,8 @@ def main():
         clean.mkdir()
         for name in FIXTURE:
             shutil.copyfile(ROOT / 'examples' / name, incremental / name)
-        call('Cold build', incremental, 'run', 'bundle', '-j', '2')
+        report_args = ('--report', str(args.report.resolve())) if args.report else ()
+        call('Cold build', incremental, 'run', 'bundle', '-j', '2', *report_args)
         warm = call('Unchanged inputs', incremental, 'run', 'bundle', '-j', '2')
         if '0 executed, 3 cached' not in warm:
             raise SystemExit('Expected all tasks to be cached')
@@ -48,6 +50,10 @@ def main():
         update = call('Incremental build', incremental, 'run', 'bundle', '-j', '2')
         if '2 executed, 1 cached' not in update or '[HIT] catalog' not in update:
             raise SystemExit('Expected the catalog branch to be a cache hit')
+        (incremental / 'out/store.json').unlink()
+        restored = call('Delete store.json and restore it from the artifact cache', incremental, 'run', 'bundle', '-j', '2')
+        if '0 executed, 2 cached, 1 restored' not in restored:
+            raise SystemExit('Expected the missing bundle to be restored without execution')
         for name in FIXTURE:
             shutil.copyfile(incremental / name, clean / name)
         call('Full build in a separate empty workspace', clean, 'run', 'bundle', '-j', '2')

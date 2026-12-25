@@ -5,3 +5,5 @@ __pycache__/
 demo-output/
 examples/out/
 buildscope-demo.txt
+buildscope-trace.json
+buildscope-benchmark.json

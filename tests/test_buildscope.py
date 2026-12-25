@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -5,6 +6,7 @@ from unittest.mock import patch
 
 from buildscope.config import ConfigError, load_config, plan
 from buildscope.engine import explain, read_records, run, transaction
+from buildscope.report import report_path
 
 
 CONFIG = '''
@@ -44,10 +46,10 @@ class BuildTests(unittest.TestCase):
         _, tasks = load_config(self.file)
         return tasks
 
-    def build(self, tasks, target='bundle', *, force=False, jobs=2):
+    def build(self, tasks, target='bundle', *, force=False, jobs=2, report=None):
         lines = []
         success = run(self.root, tasks, [target], self.file.name, jobs=jobs,
-                      force=force, timeout=10, emit=lines.append)
+                      force=force, timeout=10, emit=lines.append, report_path=report)
         return success, '\n'.join(lines)
 
     def test_incremental_matches_full_and_explain_is_read_only(self):
@@ -157,6 +159,29 @@ outputs = ["a.out"]
         success, log = self.build(task, target='edit')
         self.assertFalse(success)
         self.assertIn('Declared inputs changed', log)
+
+    def test_report_tracks_dependencies_failures_and_safe_destination(self):
+        tasks = self.configure()
+        destination = self.root / 'trace.json'
+        success, log = self.build(tasks, report=destination)
+        self.assertTrue(success, log)
+        data = json.loads(destination.read_text(encoding='utf-8'))
+        self.assertEqual(data['schema_version'], 1)
+        self.assertEqual([entry['status'] for entry in data['tasks']], ['executed'] * 3)
+        self.assertEqual(len(data['traceEvents']), 3)
+        self.assertEqual(data['critical_path']['tasks'][-1], 'bundle')
+        entries = {entry['task']: entry for entry in data['tasks']}
+        for dep in ('a', 'b'):
+            self.assertLessEqual(entries[dep]['start_us'] + entries[dep]['duration_us'], entries['bundle']['start_us'])
+        self.assertLessEqual(data['critical_path']['duration_us'], data['elapsed_us'])
+        self.write('task.py', 'raise SystemExit(7)')
+        self.assertFalse(self.build(tasks, jobs=1, report=destination)[0])
+        failure = json.loads(destination.read_text(encoding='utf-8'))
+        self.assertEqual([entry['status'] for entry in failure['tasks']], ['failed', 'blocked', 'blocked'])
+        with self.assertRaisesRegex(ConfigError, 'regular .json'):
+            report_path(self.root / 'a.txt', self.file, self.root, tasks)
+        with self.assertRaisesRegex(ConfigError, 'overlaps'):
+            report_path(self.root / '.buildscope' / 'trace.json', self.file, self.root, tasks)
 
 
 if __name__ == '__main__':
