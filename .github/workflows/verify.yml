@@ -19,6 +19,7 @@ jobs:
       - run: python -m buildscope run package
       - run: python dist/buildscope.pyz --version
       - run: python demo.py --runner dist/buildscope.pyz --transcript buildscope-demo.txt --report buildscope-trace.json
+      - run: python demo_remote.py --runner dist/buildscope.pyz --transcript buildscope-remote-demo.txt
       - run: python benchmark.py --output buildscope-benchmark.json
       - uses: actions/upload-artifact@v4
         with:
@@ -26,6 +27,7 @@ jobs:
           path: |
             buildscope-demo.txt
             buildscope-trace.json
+            buildscope-remote-demo.txt
             buildscope-benchmark.json
       - uses: actions/upload-artifact@v4
         with:

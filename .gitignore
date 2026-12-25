@@ -8,3 +8,4 @@ buildscope-demo.txt
 buildscope-trace.json
 buildscope-benchmark.json
 dist/
+buildscope-remote-demo.txt
