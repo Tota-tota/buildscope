@@ -1,0 +1,64 @@
+"""Generate a shareable transcript by running the real CLI in two temporary workspaces."""
+import argparse
+import hashlib
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parent
+FIXTURE = ('buildscope.toml', 'build.py', 'catalog.txt', 'prices.txt')
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--transcript', type=Path)
+    args = parser.parse_args()
+    transcript = []
+
+    def show(line):
+        print(line)
+        transcript.append(line)
+
+    def call(title, workspace, *options):
+        show(f'\n=== {title} ===')
+        show(f'$ python -m buildscope -f {workspace.name}/buildscope.toml {" ".join(options)}')
+        result = subprocess.run([sys.executable, '-m', 'buildscope', '-f', str(workspace / 'buildscope.toml'),
+                                 *options], cwd=ROOT, text=True, capture_output=True, check=False)
+        show(result.stdout.rstrip())
+        if result.returncode:
+            raise SystemExit(result.stderr or result.returncode)
+        return result.stdout
+
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        incremental, clean = base / 'incremental', base / 'clean'
+        incremental.mkdir()
+        clean.mkdir()
+        for name in FIXTURE:
+            shutil.copyfile(ROOT / 'examples' / name, incremental / name)
+        call('Cold build', incremental, 'run', 'bundle', '-j', '2')
+        warm = call('Unchanged inputs', incremental, 'run', 'bundle', '-j', '2')
+        if '0 executed, 3 cached' not in warm:
+            raise SystemExit('Expected all tasks to be cached')
+        (incremental / 'prices.txt').write_text('notebook=1400\npen=300\n', encoding='utf-8')
+        call('Change only prices.txt and explain', incremental, 'explain', 'bundle')
+        update = call('Incremental build', incremental, 'run', 'bundle', '-j', '2')
+        if '2 executed, 1 cached' not in update or '[HIT] catalog' not in update:
+            raise SystemExit('Expected the catalog branch to be a cache hit')
+        for name in FIXTURE:
+            shutil.copyfile(incremental / name, clean / name)
+        call('Full build in a separate empty workspace', clean, 'run', 'bundle', '-j', '2')
+        first = (incremental / 'out/store.json').read_bytes()
+        second = (clean / 'out/store.json').read_bytes()
+        if first != second:
+            raise SystemExit('Incremental and clean output differ')
+        show(f'\nIdentical output bytes: SHA-256 {hashlib.sha256(first).hexdigest()}')
+    if args.transcript is not None:
+        args.transcript.write_text('\n'.join(transcript) + '\n', encoding='utf-8')
+
+
+if __name__ == '__main__':
+    main()

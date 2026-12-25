@@ -1,0 +1,23 @@
+name: Verify BuildScope
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m unittest discover -v
+      - run: python demo.py --transcript buildscope-demo.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: buildscope-demo-${{ matrix.os }}
+          path: buildscope-demo.txt

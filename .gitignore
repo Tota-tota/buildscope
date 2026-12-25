@@ -3,3 +3,5 @@ __pycache__/
 .buildscope/
 *.py[co]
 demo-output/
+examples/out/
+buildscope-demo.txt

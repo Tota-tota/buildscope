@@ -1,0 +1,15 @@
+[tasks.catalog]
+command = ["{python}", "build.py", "catalog", "catalog.txt", "out/catalog.txt"]
+inputs = ["build.py", "catalog.txt"]
+outputs = ["out/catalog.txt"]
+
+[tasks.prices]
+command = ["{python}", "build.py", "prices", "prices.txt", "out/prices.txt"]
+inputs = ["build.py", "prices.txt"]
+outputs = ["out/prices.txt"]
+
+[tasks.bundle]
+command = ["{python}", "build.py", "bundle", "out/catalog.txt", "out/prices.txt", "out/store.json"]
+deps = ["catalog", "prices"]
+inputs = ["build.py", "out/catalog.txt", "out/prices.txt"]
+outputs = ["out/store.json"]

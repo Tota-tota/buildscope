@@ -1,0 +1,2 @@
+notebook=1200
+pen=300
