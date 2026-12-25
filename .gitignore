@@ -7,3 +7,4 @@ examples/out/
 buildscope-demo.txt
 buildscope-trace.json
 buildscope-benchmark.json
+dist/

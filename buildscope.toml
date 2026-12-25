@@ -1,0 +1,12 @@
+[tools.python]
+version = ["{python}", "--version"]
+
+[tasks.package]
+command = ["{python}", "scripts/package_cli.py", "dist/buildscope.pyz"]
+inputs = [
+    "buildscope.toml", "LICENSE", "scripts/package_cli.py",
+    "buildscope/__init__.py", "buildscope/__main__.py", "buildscope/artifacts.py",
+    "buildscope/config.py", "buildscope/engine.py", "buildscope/report.py",
+]
+outputs = ["dist/buildscope.pyz"]
+tools = ["python"]

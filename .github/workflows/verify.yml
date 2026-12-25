@@ -16,7 +16,9 @@ jobs:
         with:
           python-version: '3.13'
       - run: python -m unittest discover -v
-      - run: python demo.py --transcript buildscope-demo.txt --report buildscope-trace.json
+      - run: python -m buildscope run package
+      - run: python dist/buildscope.pyz --version
+      - run: python demo.py --runner dist/buildscope.pyz --transcript buildscope-demo.txt --report buildscope-trace.json
       - run: python benchmark.py --output buildscope-benchmark.json
       - uses: actions/upload-artifact@v4
         with:
@@ -25,3 +27,16 @@ jobs:
             buildscope-demo.txt
             buildscope-trace.json
             buildscope-benchmark.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: buildscope-package-${{ matrix.os }}
+          path: dist/buildscope.pyz
+  compare-packages:
+    runs-on: ubuntu-24.04
+    needs: test
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: buildscope-package-*
+          path: packages
+      - run: cmp packages/buildscope-package-ubuntu-24.04/buildscope.pyz packages/buildscope-package-windows-latest/buildscope.pyz

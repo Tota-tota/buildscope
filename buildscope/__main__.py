@@ -4,6 +4,7 @@ import sys
 import tomllib
 from pathlib import Path
 
+from . import __version__
 from .config import ConfigError, load_config, plan
 from .engine import explain, garbage_collect, run
 from .report import report_path
@@ -18,6 +19,7 @@ def positive(value):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Explainable incremental task runner')
+    parser.add_argument('--version', action='version', version=f'BuildScope {__version__}')
     parser.add_argument('-f', '--file', type=Path, default=Path('buildscope.toml'))
     commands = parser.add_subparsers(dest='action', required=True)
     gc = commands.add_parser('cache-gc', help='find unused local artifacts')
