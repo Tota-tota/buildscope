@@ -9,6 +9,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+from .artifacts import Artifacts
 from .config import ConfigError, plan, workspace_path
 
 
@@ -104,6 +105,7 @@ def read_records(root, namespace):
 def explain(root, tasks, targets, namespace):
     saved = read_records(root, namespace)
     env, pending, report = dict(os.environ), set(), {}
+    artifacts = Artifacts(root)
     for name in plan(tasks, targets):
         task = tasks[name]
         dirty = [item for item in task.deps if item in pending]
@@ -112,7 +114,10 @@ def explain(root, tasks, targets, namespace):
         else:
             try:
                 current = signature(task, root, saved, env)
-                reasons = differences(saved.get(name), current, hashes(root, task.outputs))
+                outputs = hashes(root, task.outputs)
+                missing = artifacts.candidates(saved.get(name), current, outputs)
+                reasons = ([f'can restore missing output: {item}' for item in missing]
+                           if missing else differences(saved.get(name), current, outputs))
             except (ConfigError, OSError) as error:
                 reasons = [str(error)]
         if reasons:
@@ -139,7 +144,8 @@ def run(root, tasks, targets, namespace, *, jobs, force, timeout, emit=print):
     names = plan(tasks, targets)
     env = dict(os.environ)
     done, active, errors = {}, {}, []
-    executed = cached = 0
+    executed = cached = restored = 0
+    artifacts = Artifacts(root)
     with transaction(root) as db, ThreadPoolExecutor(max_workers=jobs) as pool:
         saved = records(db, namespace)
         remaining = dict.fromkeys(names)
@@ -154,8 +160,9 @@ def run(root, tasks, targets, namespace, *, jobs, force, timeout, emit=print):
                     del remaining[name]
                     try:
                         current = signature(task, root, done, env)
-                        reasons = ['forced rebuild'] if force else differences(
-                            saved.get(name), current, hashes(root, task.outputs))
+                        outputs = hashes(root, task.outputs)
+                        reasons = ['forced rebuild'] if force else differences(saved.get(name), current, outputs)
+                        missing = [] if force else artifacts.candidates(saved.get(name), current, outputs)
                     except (ConfigError, OSError) as error:
                         errors.append(f'{name}: {error}')
                         break
@@ -164,6 +171,16 @@ def run(root, tasks, targets, namespace, *, jobs, force, timeout, emit=print):
                         cached += 1
                         emit(f'[HIT] {name}')
                         continue
+                    if missing:
+                        try:
+                            artifacts.restore(saved[name], missing)
+                        except (ConfigError, OSError) as error:
+                            reasons.append(f'restore unavailable: {error}')
+                        else:
+                            done[name] = saved[name]
+                            restored += 1
+                            emit(f'[RESTORE] {name}: {", ".join(missing)}')
+                            continue
                     emit(f'[RUN] {name}: {"; ".join(reasons)}')
                     db.execute('DELETE FROM results WHERE config = ? AND task = ?', (namespace, name))
                     active[pool.submit(execute, task, root, env, timeout, current)] = (name, current)
@@ -174,17 +191,18 @@ def run(root, tasks, targets, namespace, *, jobs, force, timeout, emit=print):
                     name, current = active.pop(future)
                     try:
                         outputs, messages = future.result()
+                        modes = artifacts.save(outputs)
                     except (ConfigError, OSError, subprocess.TimeoutExpired) as error:
                         errors.append(f'{name}: {error}')
                         continue
                     if messages:
                         emit(f'[{name}] {messages}')
-                    result = {'signature': current, 'outputs': outputs}
+                    result = {'signature': current, 'outputs': outputs, 'modes': modes}
                     done[name] = result
                     db.execute('INSERT INTO results VALUES (?, ?, ?)', (namespace, name, json.dumps(result)))
             elif errors:
                 break
     for error in errors:
         emit(f'[FAIL] {error}')
-    emit(f'{executed} executed, {cached} cached, {len(errors)} failed, {len(remaining)} blocked')
+    emit(f'{executed} executed, {cached} cached, {restored} restored, {len(errors)} failed, {len(remaining)} blocked')
     return not errors

@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from buildscope.config import ConfigError, load_config, plan
-from buildscope.engine import explain, run, transaction
+from buildscope.engine import explain, read_records, run, transaction
 
 
 CONFIG = '''
@@ -76,12 +76,29 @@ class BuildTests(unittest.TestCase):
         (self.root / 'b.out').unlink()
         report = explain(self.root, tasks, ['bundle'], self.file.name)
         self.assertIn('output changed: a.out', report['a'])
-        self.assertIn('output missing: b.out', report['b'])
+        self.assertIn('can restore missing output: b.out', report['b'])
         success, log = self.build(tasks)
         self.assertTrue(success, log)
-        self.assertIn('2 executed, 1 cached', log)
+        self.assertIn('1 executed, 1 cached, 1 restored', log)
         with self.assertRaisesRegex(ConfigError, 'requires a dependency on b'):
             self.configure(CONFIG.replace('deps = ["a", "b"]', 'deps = ["a"]'))
+
+    def test_restore_without_execution_and_corrupt_blob_rebuilds(self):
+        tasks = self.configure()
+        self.assertTrue(self.build(tasks)[0])
+        (self.root / 'bundle.txt').unlink()
+        success, log = self.build(tasks)
+        self.assertTrue(success, log)
+        self.assertIn('0 executed, 2 cached, 1 restored', log)
+        self.assertEqual((self.root / 'bundle.txt').read_bytes(), b'HELLOWORLD')
+        record = read_records(self.root, self.file.name)['bundle']
+        blob = self.root / '.buildscope' / 'blobs' / record['outputs']['bundle.txt']
+        blob.write_bytes(b'CORRUPTED')
+        (self.root / 'bundle.txt').unlink()
+        success, log = self.build(tasks)
+        self.assertTrue(success, log)
+        self.assertIn('restore unavailable: Artifact checksum mismatch', log)
+        self.assertEqual(blob.read_bytes(), b'HELLOWORLD')
 
     def test_cycle_and_workspace_escape_are_rejected(self):
         with self.assertRaisesRegex(ConfigError, r'a -> b -> a'):
