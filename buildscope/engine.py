@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import platform
 import shutil
 import sqlite3
 import subprocess
@@ -12,6 +13,7 @@ from pathlib import Path
 from .artifacts import Artifacts
 from .config import ConfigError, plan, workspace_path
 from .report import BuildReport, write_report
+from .remote import RemoteError
 
 
 def digest(value):
@@ -69,6 +71,18 @@ def signature(task, root, dependencies, env, versions):
     }
     if task.tools:
         current['tools'] = {tool.name: versions[tool.name] for tool in task.tools}
+    if task.shared:
+        def binary_identity(path):
+            with Path(path).open('rb') as executable:
+                return hashlib.file_digest(executable, 'sha256').hexdigest()
+
+        current['platform'] = [platform.system(), platform.machine(), *platform.libc_ver()]
+        # Only executable locations are normalized. Arguments and version text must be stable.
+        current['command'][0] = Path(current['executable']).name
+        current['executable'] = binary_identity(current['executable'])
+        current['tools'] = {name: {'command': [Path(tool['executable']).name, *tool['command'][1:]],
+                                   'executable': binary_identity(tool['executable']), 'version': tool['version']}
+                            for name, tool in current['tools'].items()}
     return current
 
 
@@ -81,6 +95,8 @@ def differences(before, current, outputs):
         reasons.append('command changed')
     if previous['declared_outputs'] != current['declared_outputs']:
         reasons.append('output declarations changed')
+    if previous.get('platform') != current.get('platform'):
+        reasons.append('shared execution platform changed')
     for field, label in [('inputs', 'input'), ('dependencies', 'dependency'), ('environment', 'environment')]:
         old, new = previous[field], current[field]
         reasons.extend(f'{label} changed: {key}' for key in sorted(old.keys() | new.keys()) if old.get(key) != new.get(key))
@@ -184,8 +200,8 @@ def explain(root, tasks, targets, namespace):
     return report
 
 
-def execute(task, root, env, timeout, current):
-    completed = subprocess.run((current['executable'], *task.command[1:]), cwd=root, env=env, shell=False, check=False,
+def execute(task, root, env, timeout, current, executable):
+    completed = subprocess.run((executable, *task.command[1:]), cwd=root, env=env, shell=False, check=False,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                errors='replace', timeout=timeout)
     if completed.returncode:
@@ -198,11 +214,11 @@ def execute(task, root, env, timeout, current):
         raise ConfigError(f'{error}\n{completed.stdout.rstrip()}'.rstrip()) from error
 
 
-def run(root, tasks, targets, namespace, *, jobs, force, timeout, emit=print, report_path=None):
+def run(root, tasks, targets, namespace, *, jobs, force, timeout, emit=print, report_path=None, remote=None):
     names = plan(tasks, targets)
     env = dict(os.environ)
     done, active, errors = {}, {}, []
-    executed = cached = restored = 0
+    executed = cached = restored = remote_hits = 0
     artifacts = Artifacts(root)
     report = BuildReport()
     with transaction(root) as db, ThreadPoolExecutor(max_workers=jobs) as pool:
@@ -224,7 +240,7 @@ def run(root, tasks, targets, namespace, *, jobs, force, timeout, emit=print, re
                         outputs = hashes(root, task.outputs)
                         reasons = ['forced rebuild'] if force else differences(saved.get(name), current, outputs)
                         missing = [] if force else artifacts.candidates(saved.get(name), current, outputs)
-                    except (ConfigError, OSError) as error:
+                    except (ConfigError, OSError, RuntimeError) as error:
                         errors.append(f'{name}: {error}')
                         report.record(name, 'failed', started)
                         break
@@ -245,9 +261,24 @@ def run(root, tasks, targets, namespace, *, jobs, force, timeout, emit=print, re
                             report.record(name, 'restored', started, reasons)
                             emit(f'[RESTORE] {name}: {", ".join(missing)}')
                             continue
+                    if remote and task.shared and not force:
+                        try:
+                            result = remote.restore(root, artifacts, task, current, outputs)
+                        except (RemoteError, ConfigError, OSError, RuntimeError) as error:
+                            emit(f'[REMOTE REJECT] {name}: {error}')
+                        else:
+                            if result is not None:
+                                done[name] = result
+                                db.execute('INSERT OR REPLACE INTO results VALUES (?, ?, ?)',
+                                           (namespace, name, json.dumps(result)))
+                                remote_hits += 1
+                                report.record(name, 'remote-hit', started, reasons)
+                                emit(f'[REMOTE HIT] {name}')
+                                continue
                     emit(f'[RUN] {name}: {"; ".join(reasons)}')
                     db.execute('DELETE FROM results WHERE config = ? AND task = ?', (namespace, name))
-                    future = pool.submit(execute, task, root, env, timeout, current)
+                    executable = executable_path(task.command[0], root, env) if task.shared else current['executable']
+                    future = pool.submit(execute, task, root, env, timeout, current, executable)
                     active[future] = (name, current, started, reasons)
                     executed += 1
             if active:
@@ -267,6 +298,11 @@ def run(root, tasks, targets, namespace, *, jobs, force, timeout, emit=print, re
                     done[name] = result
                     report.record(name, 'executed', started, reasons)
                     db.execute('INSERT INTO results VALUES (?, ?, ?)', (namespace, name, json.dumps(result)))
+                    if remote and tasks[name].shared:
+                        try:
+                            remote.publish(artifacts, tasks[name], result)
+                        except (RemoteError, ConfigError, OSError) as error:
+                            emit(f'[REMOTE SKIP] {name}: {error}')
             elif errors:
                 break
     for error in errors:
@@ -275,5 +311,6 @@ def run(root, tasks, targets, namespace, *, jobs, force, timeout, emit=print, re
         for name in remaining:
             report.record(name, 'blocked', report.now())
         write_report(report_path, report.data(names, tasks))
-    emit(f'{executed} executed, {cached} cached, {restored} restored, {len(errors)} failed, {len(remaining)} blocked')
+    emit(f'{executed} executed, {cached} cached, {restored} restored, {len(errors)} failed, {len(remaining)} blocked'
+         + (f', {remote_hits} remote hits' if remote else ''))
     return not errors

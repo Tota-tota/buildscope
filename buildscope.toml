@@ -7,6 +7,8 @@ inputs = [
     "buildscope.toml", "LICENSE", "scripts/package_cli.py",
     "buildscope/__init__.py", "buildscope/__main__.py", "buildscope/artifacts.py",
     "buildscope/config.py", "buildscope/engine.py", "buildscope/report.py",
+    "buildscope/cache_server.py", "buildscope/remote.py",
 ]
 outputs = ["dist/buildscope.pyz"]
 tools = ["python"]
+shared = true

@@ -25,6 +25,7 @@ class Task:
     outputs: tuple[str, ...]
     env: tuple[str, ...]
     tools: tuple[Tool, ...] = ()
+    shared: bool = False
 
 
 def workspace_path(root: Path, relative: str) -> Path:
@@ -80,15 +81,18 @@ def load_config(path: Path):
     for name, table in tables.items():
         if not re.fullmatch(r'[A-Za-z0-9_-]+', name) or not isinstance(table, dict):
             raise ConfigError(f'Invalid task: {name!r}')
-        if extras := set(table) - {'command', 'deps', 'inputs', 'outputs', 'env', 'tools'}:
+        if extras := set(table) - {'command', 'deps', 'inputs', 'outputs', 'env', 'tools', 'shared'}:
             raise ConfigError(f'{name}: unknown fields {", ".join(sorted(extras))}')
         command = expand_python(strings(name, 'command', table, required=True))
         tool_names = strings(name, 'tools', table)
         if unknown := set(tool_names) - tools.keys():
             raise ConfigError(f'{name}: unknown tools {", ".join(sorted(unknown))}')
+        shared = table.get('shared', False)
+        if type(shared) is not bool or (shared and not tool_names):
+            raise ConfigError(f'{name}: shared must be boolean and shared tasks must declare tools')
         task = Task(name, command, strings(name, 'deps', table), strings(name, 'inputs', table),
                     strings(name, 'outputs', table, required=True), strings(name, 'env', table),
-                    tuple(tools[tool] for tool in tool_names))
+                    tuple(tools[tool] for tool in tool_names), shared)
         for relative in task.inputs + task.outputs:
             workspace_path(root, relative)
         for output in task.outputs:
@@ -105,6 +109,8 @@ def load_config(path: Path):
     ancestors = {}
     for name in order:
         task = tasks[name]
+        if task.shared and any(not tasks[dep].shared for dep in task.deps):
+            raise ConfigError(f'{name}: every dependency of a shared task must also be shared')
         ancestors[name] = set(task.deps).union(*(ancestors[dep] for dep in task.deps))
         for item in task.inputs:
             identity = workspace_path(root, item).resolve().relative_to(root).as_posix().casefold()

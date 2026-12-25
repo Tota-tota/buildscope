@@ -29,11 +29,11 @@ class BuildReport:
             entry = self.entries[name]
             ancestors = [chains[dep] for dep in tasks[name].deps]
             length, chain = max(ancestors, key=lambda pair: pair[0], default=(0, []))
-            own = entry['duration_us'] if entry['status'] in {'executed', 'restored'} else 0
+            own = entry['duration_us'] if entry['status'] in {'executed', 'restored', 'remote-hit'} else 0
             chains[name] = (length + own, [*chain, name] if own else chain)
         duration, chain = max(chains.values(), key=lambda pair: pair[0], default=(0, []))
         intervals = sorted(((name, self.entries[name]) for name in order
-                            if self.entries[name]['status'] in {'executed', 'restored', 'failed'}),
+                            if self.entries[name]['status'] in {'executed', 'restored', 'remote-hit', 'failed'}),
                            key=lambda item: item[1]['start_us'])
         for name, entry in intervals:
             start = entry['start_us']
