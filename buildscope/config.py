@@ -28,8 +28,12 @@ def workspace_path(root: Path, relative: str) -> Path:
             or path.parts[0].casefold() in {'.buildscope', '.git'}):
         raise ConfigError(f'Invalid workspace path: {relative!r}')
     target = root / path
-    if not target.resolve().is_relative_to(root):
+    resolved = target.resolve()
+    if not resolved.is_relative_to(root):
         raise ConfigError(f'Path escapes the workspace: {relative!r}')
+    canonical = resolved.relative_to(root).parts
+    if not canonical or canonical[0].casefold() in {'.buildscope', '.git'}:
+        raise ConfigError(f'Path resolves to reserved workspace data: {relative!r}')
     return target
 
 

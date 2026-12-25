@@ -31,7 +31,11 @@ def hashes(root, paths, *, required=False):
 
 
 def signature(task, root, dependencies, env):
-    executable = shutil.which(task.command[0], path=env.get('PATH'))
+    command = task.command[0]
+    search = os.pathsep.join(str(root / entry) for entry in os.get_exec_path(env))
+    executable = shutil.which(str(root / command) if os.path.dirname(command) else command, path=search)
+    if executable is None:
+        raise ConfigError(f'Executable not found: {command}')
     return {
         'command': [*task.command], 'executable': executable, 'declared_outputs': [*task.outputs],
         'inputs': hashes(root, task.inputs, required=True),
@@ -117,8 +121,8 @@ def explain(root, tasks, targets, namespace):
     return report
 
 
-def execute(task, root, env, timeout):
-    completed = subprocess.run(task.command, cwd=root, env=env, shell=False, check=False,
+def execute(task, root, env, timeout, executable):
+    completed = subprocess.run((executable, *task.command[1:]), cwd=root, env=env, shell=False, check=False,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                errors='replace', timeout=timeout)
     if completed.returncode:
@@ -160,7 +164,7 @@ def run(root, tasks, targets, namespace, *, jobs, force, timeout, emit=print):
                         continue
                     emit(f'[RUN] {name}: {"; ".join(reasons)}')
                     db.execute('DELETE FROM results WHERE config = ? AND task = ?', (namespace, name))
-                    active[pool.submit(execute, task, root, env, timeout)] = (name, current)
+                    active[pool.submit(execute, task, root, env, timeout, current['executable'])] = (name, current)
                     executed += 1
             if active:
                 completed, _ = wait(active, return_when=FIRST_COMPLETED)

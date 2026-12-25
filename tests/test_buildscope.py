@@ -1,0 +1,129 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from buildscope.config import ConfigError, load_config, plan
+from buildscope.engine import explain, run, transaction
+
+
+CONFIG = '''
+[tasks.a]
+command = ["{python}", "task.py", "a.txt", "a.out"]
+inputs = ["task.py", "a.txt"]
+outputs = ["a.out"]
+
+[tasks.b]
+command = ["{python}", "task.py", "b.txt", "b.out"]
+inputs = ["task.py", "b.txt"]
+outputs = ["b.out"]
+
+[tasks.bundle]
+command = ["{python}", "-c", "from pathlib import Path; Path('bundle.txt').write_bytes(Path('a.out').read_bytes() + Path('b.out').read_bytes())"]
+deps = ["a", "b"]
+inputs = ["a.out", "b.out"]
+outputs = ["bundle.txt"]
+'''
+
+
+class BuildTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.file = self.root / 'buildscope.toml'
+        self.write('a.txt', 'hello')
+        self.write('b.txt', 'world')
+        self.write('task.py', "import sys\nfrom pathlib import Path\nPath(sys.argv[2]).write_bytes(Path(sys.argv[1]).read_bytes().upper())\n")
+
+    def write(self, name, content):
+        (self.root / name).write_text(content, encoding='utf-8')
+
+    def configure(self, content=CONFIG):
+        self.write(self.file.name, content)
+        _, tasks = load_config(self.file)
+        return tasks
+
+    def build(self, tasks, target='bundle', *, force=False, jobs=2):
+        lines = []
+        success = run(self.root, tasks, [target], self.file.name, jobs=jobs,
+                      force=force, timeout=10, emit=lines.append)
+        return success, '\n'.join(lines)
+
+    def test_incremental_matches_full_and_explain_is_read_only(self):
+        tasks = self.configure()
+        self.assertEqual(plan(tasks, ['bundle']), ['a', 'b', 'bundle'])
+        self.assertIn('no successful result', explain(self.root, tasks, ['bundle'], self.file.name)['a'][0])
+        self.assertFalse((self.root / '.buildscope').exists())
+        self.assertTrue(self.build(tasks)[0])
+        self.assertIn('0 executed, 3 cached', self.build(tasks)[1])
+        self.write('a.txt', 'changed')
+        report = explain(self.root, tasks, ['bundle'], self.file.name)
+        self.assertIn('input changed: a.txt', report['a'])
+        self.assertEqual(report['b'], [])
+        self.assertIn('dependency scheduled: a', report['bundle'])
+        success, log = self.build(tasks)
+        self.assertTrue(success, log)
+        self.assertIn('2 executed, 1 cached', log)
+        incremental = (self.root / 'bundle.txt').read_bytes()
+        self.assertTrue(self.build(tasks, force=True)[0])
+        self.assertEqual(incremental, (self.root / 'bundle.txt').read_bytes())
+
+    def test_missing_or_edited_outputs_and_undeclared_dependency(self):
+        tasks = self.configure()
+        self.assertTrue(self.build(tasks)[0])
+        self.write('a.out', 'tampered')
+        (self.root / 'b.out').unlink()
+        report = explain(self.root, tasks, ['bundle'], self.file.name)
+        self.assertIn('output changed: a.out', report['a'])
+        self.assertIn('output missing: b.out', report['b'])
+        success, log = self.build(tasks)
+        self.assertTrue(success, log)
+        self.assertIn('2 executed, 1 cached', log)
+        with self.assertRaisesRegex(ConfigError, 'requires a dependency on b'):
+            self.configure(CONFIG.replace('deps = ["a", "b"]', 'deps = ["a"]'))
+
+    def test_cycle_and_workspace_escape_are_rejected(self):
+        with self.assertRaisesRegex(ConfigError, r'a -> b -> a'):
+            self.configure(CONFIG.replace('[tasks.a]', '[tasks.a]\ndeps = ["b"]')
+                                 .replace('[tasks.b]', '[tasks.b]\ndeps = ["a"]'))
+        with self.assertRaisesRegex(ConfigError, 'Invalid workspace path'):
+            self.configure(CONFIG.replace('outputs = ["a.out"]', 'outputs = ["../a.out"]'))
+        with self.assertRaisesRegex(ConfigError, 'output already owned'):
+            self.configure(CONFIG.replace('outputs = ["b.out"]', 'outputs = ["a.out"]'))
+
+    def test_failure_blocks_dependents_and_invalidates_previous_result(self):
+        tasks = self.configure()
+        self.assertTrue(self.build(tasks)[0])
+        original = (self.root / 'task.py').read_text(encoding='utf-8')
+        self.write('task.py', original + 'raise SystemExit(7)\n')
+        success, log = self.build(tasks, jobs=1)
+        self.assertFalse(success)
+        self.assertIn('[FAIL] a: exit 7', log)
+        self.assertNotIn('[RUN] bundle', log)
+        self.write('task.py', original)
+        success, log = self.build(tasks)
+        self.assertTrue(success, log)
+        self.assertIn('[RUN] a: no successful result', log)
+
+    def test_parallel_execution_and_workspace_lock(self):
+        script = """import sys, time
+from pathlib import Path
+mine, other = map(Path, sys.argv[1:])
+mine.write_bytes(b'done')
+deadline = time.monotonic() + 4
+while not other.exists():
+    if time.monotonic() > deadline:
+        raise SystemExit('peer never started')
+    time.sleep(.01)
+"""
+        self.write('peer.py', script)
+        tasks = self.configure(CONFIG.replace('"task.py", "a.txt", "a.out"', '"peer.py", "a.out", "b.out"')
+                               .replace('"task.py", "b.txt", "b.out"', '"peer.py", "b.out", "a.out"'))
+        self.assertTrue(self.build(tasks, jobs=2)[0])
+        with transaction(self.root):
+            with self.assertRaisesRegex(ConfigError, 'already holds'):
+                self.build(tasks)
+
+
+if __name__ == '__main__':
+    unittest.main()
