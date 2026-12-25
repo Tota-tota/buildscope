@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from buildscope.config import ConfigError, load_config, plan
-from buildscope.engine import explain, read_records, run, transaction
+from buildscope.engine import explain, garbage_collect, read_records, run, transaction
 from buildscope.report import report_path
 
 
@@ -182,6 +182,23 @@ outputs = ["a.out"]
             report_path(self.root / 'a.txt', self.file, self.root, tasks)
         with self.assertRaisesRegex(ConfigError, 'overlaps'):
             report_path(self.root / '.buildscope' / 'trace.json', self.file, self.root, tasks)
+
+    def test_gc_preserves_live_artifacts_and_ignores_unrelated_files(self):
+        tasks = self.configure()
+        self.assertEqual(garbage_collect(self.root), (0, 0))
+        self.assertTrue(self.build(tasks)[0])
+        self.write('a.txt', 'new')
+        self.assertTrue(self.build(tasks)[0])
+        unrelated = self.root / '.buildscope' / 'blobs' / 'notes.txt'
+        unrelated.write_text('keep', encoding='utf-8')
+        expected = garbage_collect(self.root)
+        self.assertEqual(expected[0], 2)
+        self.assertEqual(garbage_collect(self.root), expected)
+        self.assertEqual(garbage_collect(self.root, apply=True), expected)
+        self.assertEqual(garbage_collect(self.root), (0, 0))
+        self.assertTrue(unrelated.is_file())
+        (self.root / 'bundle.txt').unlink()
+        self.assertIn('[RESTORE] bundle', self.build(tasks)[1])
 
 
 if __name__ == '__main__':

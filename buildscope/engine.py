@@ -103,6 +103,29 @@ def read_records(root, namespace):
         return records(db, namespace) if table else {}
 
 
+def garbage_collect(root, *, apply=False):
+    path = state_path(root)
+    artifacts = Artifacts(root)
+
+    def scan(db):
+        table = db.execute("SELECT 1 FROM sqlite_master WHERE name = 'results'").fetchone()
+        rows = db.execute('SELECT data FROM results') if table else ()
+        live = {digest for (value,) in rows for digest in json.loads(value)['outputs'].values()}
+        entries = [(entry, entry.stat().st_size) for entry in artifacts.unreferenced(live)]
+        if apply:
+            for entry, _ in entries:
+                entry.unlink()
+        return len(entries), sum(size for _, size in entries)
+
+    if not path.is_file():
+        return 0, 0
+    if apply:
+        with transaction(root) as db:
+            return scan(db)
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=2)) as db:
+        return scan(db)
+
+
 def explain(root, tasks, targets, namespace):
     saved = read_records(root, namespace)
     env, pending, report = dict(os.environ), set(), {}

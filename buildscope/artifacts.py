@@ -77,3 +77,12 @@ class Artifacts:
             checksum = result['outputs'][item]
             self.copy(self.blob(checksum), workspace_path(self.root, item), checksum,
                       result['modes'][item], only_missing=True)
+
+    def unreferenced(self, live):
+        if self.directory.resolve() != self.directory:
+            raise ConfigError('Artifact cache must use ordinary paths')
+        if not self.directory.exists():
+            return []
+        return sorted(path for path in self.directory.iterdir()
+                      if re.fullmatch(r'[a-f0-9]{64}', path.name) and path.name not in live
+                      and not path.is_symlink() and path.is_file() and path.resolve() == path)

@@ -5,7 +5,7 @@ import tomllib
 from pathlib import Path
 
 from .config import ConfigError, load_config, plan
-from .engine import explain, run
+from .engine import explain, garbage_collect, run
 from .report import report_path
 
 
@@ -20,6 +20,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description='Explainable incremental task runner')
     parser.add_argument('-f', '--file', type=Path, default=Path('buildscope.toml'))
     commands = parser.add_subparsers(dest='action', required=True)
+    gc = commands.add_parser('cache-gc', help='find unused local artifacts')
+    gc.add_argument('--apply', action='store_true', help='delete only unreferenced artifact blobs')
     for action in ('plan', 'explain', 'run'):
         command = commands.add_parser(action)
         command.add_argument('targets', nargs='+')
@@ -30,6 +32,11 @@ def main(argv=None):
             command.add_argument('--report', type=Path, metavar='FILE.json', help='write task timings and trace events')
     args = parser.parse_args(argv)
     try:
+        if args.action == 'cache-gc':
+            count, size = garbage_collect(args.file.resolve().parent, apply=args.apply)
+            verb = 'Removed' if args.apply else 'Would remove'
+            print(f'{verb} {count} unreferenced artifacts ({size} bytes)')
+            return 0
         root, tasks = load_config(args.file)
         if args.action == 'plan':
             print('\n'.join(plan(tasks, args.targets)))

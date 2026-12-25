@@ -25,7 +25,11 @@ def main():
 
     def call(title, workspace, *options):
         show(f'\n=== {title} ===')
-        show(f'$ python -m buildscope -f {workspace.name}/buildscope.toml {" ".join(options)}')
+        display = list(options)
+        if '--report' in display:
+            position = display.index('--report') + 1
+            display[position] = Path(display[position]).name
+        show(f'$ python -m buildscope -f {workspace.name}/buildscope.toml {" ".join(display)}')
         result = subprocess.run([sys.executable, '-m', 'buildscope', '-f', str(workspace / 'buildscope.toml'),
                                  *options], cwd=ROOT, text=True, capture_output=True, check=False)
         show(result.stdout.rstrip())
