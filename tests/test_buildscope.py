@@ -200,6 +200,33 @@ outputs = ["a.out"]
         (self.root / 'bundle.txt').unlink()
         self.assertIn('[RESTORE] bundle', self.build(tasks)[1])
 
+    def test_tool_version_change_is_selective_and_probe_runs_once(self):
+        self.write('version.txt', '1.0')
+        self.write('probe.py', "from pathlib import Path\nwith Path('calls.txt').open('a') as calls:\n    calls.write('probe\\n')\nprint(Path('version.txt').read_text())\n")
+        tasks = self.configure('[tools.compiler]\nversion = ["{python}", "probe.py"]\n' +
+                               CONFIG.replace('[tasks.a]', '[tasks.a]\ntools = ["compiler"]')
+                               .replace('[tasks.bundle]', '[tasks.bundle]\ntools = ["compiler"]'))
+        self.assertTrue(self.build(tasks)[0])
+        self.assertEqual((self.root / 'calls.txt').read_text().splitlines(), ['probe'])
+        self.assertIn('0 executed, 3 cached', self.build(tasks)[1])
+        self.write('version.txt', '2.0')
+        reasons = explain(self.root, tasks, ['bundle'], self.file.name)
+        self.assertIn('tool version changed: compiler', reasons['a'])
+        self.assertEqual(reasons['b'], [])
+        rebuilt, log = self.build(tasks)
+        self.assertTrue(rebuilt, log)
+        self.assertIn('[RUN] a: tool version changed: compiler', log)
+        self.assertIn('2 executed, 1 cached', log)
+        self.assertEqual(len((self.root / 'calls.txt').read_text().splitlines()), 4)
+        self.write('probe.py', 'raise SystemExit(7)')
+        with self.assertRaisesRegex(ConfigError, 'version probe exited 7'):
+            self.build(tasks)
+        self.assertIn('1 cached', self.build(tasks, target='b')[1])
+
+    def test_undeclared_tool_is_rejected(self):
+        with self.assertRaisesRegex(ConfigError, 'unknown tools missing'):
+            self.configure(CONFIG.replace('[tasks.a]', '[tasks.a]\ntools = ["missing"]'))
+
 
 if __name__ == '__main__':
     unittest.main()

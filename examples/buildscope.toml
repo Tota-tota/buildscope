@@ -1,12 +1,16 @@
+[tools.price-compiler]
+version = ["{python}", "price_compiler.py", "--version"]
+
 [tasks.catalog]
 command = ["{python}", "build.py", "catalog", "catalog.txt", "out/catalog.txt"]
 inputs = ["build.py", "catalog.txt"]
 outputs = ["out/catalog.txt"]
 
 [tasks.prices]
-command = ["{python}", "build.py", "prices", "prices.txt", "out/prices.txt"]
-inputs = ["build.py", "prices.txt"]
+command = ["{python}", "price_compiler.py", "prices.txt", "out/prices.txt"]
+inputs = ["price_compiler.py", "prices.txt"]
 outputs = ["out/prices.txt"]
+tools = ["price-compiler"]
 
 [tasks.bundle]
 command = ["{python}", "build.py", "bundle", "out/catalog.txt", "out/prices.txt", "out/store.json"]
