@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from buildscope.config import ConfigError, load_config, plan
 from buildscope.engine import explain, run, transaction
@@ -123,6 +124,22 @@ while not other.exists():
         with transaction(self.root):
             with self.assertRaisesRegex(ConfigError, 'already holds'):
                 self.build(tasks)
+
+    def test_declared_environment_and_mutating_inputs(self):
+        tasks = self.configure(CONFIG.replace('[tasks.a]', '[tasks.a]\nenv = ["BUILDSCOPE_TEST_INPUT"]'))
+        with patch.dict('os.environ', {'BUILDSCOPE_TEST_INPUT': 'first'}):
+            self.assertTrue(self.build(tasks)[0])
+        with patch.dict('os.environ', {'BUILDSCOPE_TEST_INPUT': 'second'}):
+            report = explain(self.root, tasks, ['bundle'], self.file.name)
+            self.assertIn('environment changed: BUILDSCOPE_TEST_INPUT', report['a'])
+        task = self.configure('''[tasks.edit]
+command = ["{python}", "-c", "from pathlib import Path; Path('a.txt').write_bytes(b'new'); Path('a.out').write_bytes(b'old')"]
+inputs = ["a.txt"]
+outputs = ["a.out"]
+''')
+        success, log = self.build(task, target='edit')
+        self.assertFalse(success)
+        self.assertIn('Declared inputs changed', log)
 
 
 if __name__ == '__main__':

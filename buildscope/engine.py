@@ -66,7 +66,7 @@ def differences(before, current, outputs):
 
 def state_path(root: Path):
     path = root / '.buildscope' / 'state.sqlite3'
-    if path.parent.is_symlink() or path.is_symlink() or not path.resolve().is_relative_to(root):
+    if path.parent.is_symlink() or path.is_symlink() or path.resolve() != path:
         raise ConfigError('Build state must be a regular path inside .buildscope')
     return path
 
@@ -121,13 +121,15 @@ def explain(root, tasks, targets, namespace):
     return report
 
 
-def execute(task, root, env, timeout, executable):
-    completed = subprocess.run((executable, *task.command[1:]), cwd=root, env=env, shell=False, check=False,
+def execute(task, root, env, timeout, current):
+    completed = subprocess.run((current['executable'], *task.command[1:]), cwd=root, env=env, shell=False, check=False,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                errors='replace', timeout=timeout)
     if completed.returncode:
         raise ConfigError(f'exit {completed.returncode}\n{completed.stdout.rstrip()}')
     try:
+        if hashes(root, task.inputs, required=True) != current['inputs']:
+            raise ConfigError('Declared inputs changed while the task was running')
         return hashes(root, task.outputs, required=True), completed.stdout.rstrip()
     except ConfigError as error:
         raise ConfigError(f'{error}\n{completed.stdout.rstrip()}'.rstrip()) from error
@@ -164,7 +166,7 @@ def run(root, tasks, targets, namespace, *, jobs, force, timeout, emit=print):
                         continue
                     emit(f'[RUN] {name}: {"; ".join(reasons)}')
                     db.execute('DELETE FROM results WHERE config = ? AND task = ?', (namespace, name))
-                    active[pool.submit(execute, task, root, env, timeout, current['executable'])] = (name, current)
+                    active[pool.submit(execute, task, root, env, timeout, current)] = (name, current)
                     executed += 1
             if active:
                 completed, _ = wait(active, return_when=FIRST_COMPLETED)
