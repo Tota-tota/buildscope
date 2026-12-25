@@ -6,6 +6,7 @@ from pathlib import Path
 
 from .config import ConfigError, load_config, plan
 from .engine import explain, run
+from .report import report_path
 
 
 def positive(value):
@@ -26,6 +27,7 @@ def main(argv=None):
             command.add_argument('-j', '--jobs', type=positive, default=4)
             command.add_argument('--force', action='store_true')
             command.add_argument('--timeout', type=positive, default=120, help='per task, in seconds')
+            command.add_argument('--report', type=Path, metavar='FILE.json', help='write task timings and trace events')
     args = parser.parse_args(argv)
     try:
         root, tasks = load_config(args.file)
@@ -35,8 +37,9 @@ def main(argv=None):
             for name, reasons in explain(root, tasks, args.targets, args.file.resolve().name).items():
                 print(f'[RUN] {name}: {"; ".join(reasons)}' if reasons else f'[HIT] {name}')
         else:
+            output = report_path(args.report, args.file, root, tasks) if args.report is not None else None
             return 0 if run(root, tasks, args.targets, args.file.resolve().name, jobs=args.jobs,
-                            force=args.force, timeout=args.timeout) else 1
+                            force=args.force, timeout=args.timeout, report_path=output) else 1
     except (ConfigError, OSError, sqlite3.Error, tomllib.TOMLDecodeError, RecursionError) as error:
         print(f'buildscope: {error}', file=sys.stderr)
         return 2

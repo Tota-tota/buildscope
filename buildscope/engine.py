@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .artifacts import Artifacts
 from .config import ConfigError, plan, workspace_path
+from .report import BuildReport, write_report
 
 
 def digest(value):
@@ -140,12 +141,13 @@ def execute(task, root, env, timeout, current):
         raise ConfigError(f'{error}\n{completed.stdout.rstrip()}'.rstrip()) from error
 
 
-def run(root, tasks, targets, namespace, *, jobs, force, timeout, emit=print):
+def run(root, tasks, targets, namespace, *, jobs, force, timeout, emit=print, report_path=None):
     names = plan(tasks, targets)
     env = dict(os.environ)
     done, active, errors = {}, {}, []
     executed = cached = restored = 0
     artifacts = Artifacts(root)
+    report = BuildReport()
     with transaction(root) as db, ThreadPoolExecutor(max_workers=jobs) as pool:
         saved = records(db, namespace)
         remaining = dict.fromkeys(names)
@@ -158,6 +160,7 @@ def run(root, tasks, targets, namespace, *, jobs, force, timeout, emit=print):
                     if not all(dep in done for dep in task.deps):
                         continue
                     del remaining[name]
+                    started = report.now()
                     try:
                         current = signature(task, root, done, env)
                         outputs = hashes(root, task.outputs)
@@ -165,10 +168,12 @@ def run(root, tasks, targets, namespace, *, jobs, force, timeout, emit=print):
                         missing = [] if force else artifacts.candidates(saved.get(name), current, outputs)
                     except (ConfigError, OSError) as error:
                         errors.append(f'{name}: {error}')
+                        report.record(name, 'failed', started)
                         break
                     if not reasons:
                         done[name] = saved[name]
                         cached += 1
+                        report.record(name, 'cached', started)
                         emit(f'[HIT] {name}')
                         continue
                     if missing:
@@ -179,30 +184,38 @@ def run(root, tasks, targets, namespace, *, jobs, force, timeout, emit=print):
                         else:
                             done[name] = saved[name]
                             restored += 1
+                            report.record(name, 'restored', started, reasons)
                             emit(f'[RESTORE] {name}: {", ".join(missing)}')
                             continue
                     emit(f'[RUN] {name}: {"; ".join(reasons)}')
                     db.execute('DELETE FROM results WHERE config = ? AND task = ?', (namespace, name))
-                    active[pool.submit(execute, task, root, env, timeout, current)] = (name, current)
+                    future = pool.submit(execute, task, root, env, timeout, current)
+                    active[future] = (name, current, started, reasons)
                     executed += 1
             if active:
                 completed, _ = wait(active, return_when=FIRST_COMPLETED)
                 for future in sorted(completed, key=lambda item: active[item][0]):
-                    name, current = active.pop(future)
+                    name, current, started, reasons = active.pop(future)
                     try:
                         outputs, messages = future.result()
                         modes = artifacts.save(outputs)
                     except (ConfigError, OSError, subprocess.TimeoutExpired) as error:
                         errors.append(f'{name}: {error}')
+                        report.record(name, 'failed', started, reasons)
                         continue
                     if messages:
                         emit(f'[{name}] {messages}')
                     result = {'signature': current, 'outputs': outputs, 'modes': modes}
                     done[name] = result
+                    report.record(name, 'executed', started, reasons)
                     db.execute('INSERT INTO results VALUES (?, ?, ?)', (namespace, name, json.dumps(result)))
             elif errors:
                 break
     for error in errors:
         emit(f'[FAIL] {error}')
+    if report_path is not None:
+        for name in remaining:
+            report.record(name, 'blocked', report.now())
+        write_report(report_path, report.data(names, tasks))
     emit(f'{executed} executed, {cached} cached, {restored} restored, {len(errors)} failed, {len(remaining)} blocked')
     return not errors
