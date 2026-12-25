@@ -32,18 +32,44 @@ def hashes(root, paths, *, required=False):
     return result
 
 
-def signature(task, root, dependencies, env):
-    command = task.command[0]
+def executable_path(command, root, env):
     search = os.pathsep.join(str(root / entry) for entry in os.get_exec_path(env))
     executable = shutil.which(str(root / command) if os.path.dirname(command) else command, path=search)
     if executable is None:
         raise ConfigError(f'Executable not found: {command}')
-    return {
-        'command': [*task.command], 'executable': executable, 'declared_outputs': [*task.outputs],
+    return executable
+
+
+def probe_tools(root, tasks, order, env):
+    tools = {tool.name: tool for name in order for tool in tasks[name].tools}
+    versions = {}
+    for name, tool in sorted(tools.items()):
+        try:
+            executable = executable_path(tool.version[0], root, env)
+            result = subprocess.run((executable, *tool.version[1:]), cwd=root, env=env, shell=False,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10, check=False)
+        except (OSError, subprocess.TimeoutExpired, ConfigError) as error:
+            raise ConfigError(f'Tool {name}: version probe failed: {error}') from error
+        if result.returncode:
+            raise ConfigError(f'Tool {name}: version probe exited {result.returncode}')
+        version = result.stdout.decode('utf-8', errors='replace').replace('\r\n', '\n').strip()
+        if not version or len(result.stdout) > 8192:
+            raise ConfigError(f'Tool {name}: expected nonempty version output of at most 8 KiB')
+        versions[name] = {'command': list(tool.version), 'executable': executable, 'version': version}
+    return versions
+
+
+def signature(task, root, dependencies, env, versions):
+    current = {
+        'command': [*task.command], 'executable': executable_path(task.command[0], root, env),
+        'declared_outputs': [*task.outputs],
         'inputs': hashes(root, task.inputs, required=True),
         'dependencies': {name: digest(dependencies[name]) for name in task.deps},
         'environment': {name: digest(env.get(name)) for name in task.env},
     }
+    if task.tools:
+        current['tools'] = {tool.name: versions[tool.name] for tool in task.tools}
+    return current
 
 
 def differences(before, current, outputs):
@@ -58,6 +84,12 @@ def differences(before, current, outputs):
     for field, label in [('inputs', 'input'), ('dependencies', 'dependency'), ('environment', 'environment')]:
         old, new = previous[field], current[field]
         reasons.extend(f'{label} changed: {key}' for key in sorted(old.keys() | new.keys()) if old.get(key) != new.get(key))
+    old_tools, new_tools = previous.get('tools', {}), current.get('tools', {})
+    for name in sorted(old_tools.keys() | new_tools.keys()):
+        old, new = old_tools.get(name), new_tools.get(name)
+        if old != new:
+            reason = 'tool version changed' if old and new and old['version'] != new['version'] else 'tool probe changed'
+            reasons.append(f'{reason}: {name}')
     for key, value in before['outputs'].items():
         if key not in outputs:
             reasons.append(f'output missing: {key}')
@@ -129,15 +161,17 @@ def garbage_collect(root, *, apply=False):
 def explain(root, tasks, targets, namespace):
     saved = read_records(root, namespace)
     env, pending, report = dict(os.environ), set(), {}
+    order = plan(tasks, targets)
+    versions = probe_tools(root, tasks, order, env)
     artifacts = Artifacts(root)
-    for name in plan(tasks, targets):
+    for name in order:
         task = tasks[name]
         dirty = [item for item in task.deps if item in pending]
         if dirty:
             reasons = [f'dependency scheduled: {item}' for item in dirty]
         else:
             try:
-                current = signature(task, root, saved, env)
+                current = signature(task, root, saved, env, versions)
                 outputs = hashes(root, task.outputs)
                 missing = artifacts.candidates(saved.get(name), current, outputs)
                 reasons = ([f'can restore missing output: {item}' for item in missing]
@@ -173,6 +207,7 @@ def run(root, tasks, targets, namespace, *, jobs, force, timeout, emit=print, re
     report = BuildReport()
     with transaction(root) as db, ThreadPoolExecutor(max_workers=jobs) as pool:
         saved = records(db, namespace)
+        versions = probe_tools(root, tasks, names, env)
         remaining = dict.fromkeys(names)
         while remaining or active:
             if not errors:
@@ -185,7 +220,7 @@ def run(root, tasks, targets, namespace, *, jobs, force, timeout, emit=print, re
                     del remaining[name]
                     started = report.now()
                     try:
-                        current = signature(task, root, done, env)
+                        current = signature(task, root, done, env, versions)
                         outputs = hashes(root, task.outputs)
                         reasons = ['forced rebuild'] if force else differences(saved.get(name), current, outputs)
                         missing = [] if force else artifacts.candidates(saved.get(name), current, outputs)

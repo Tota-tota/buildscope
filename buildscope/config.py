@@ -11,6 +11,12 @@ class ConfigError(ValueError):
 
 
 @dataclass(frozen=True)
+class Tool:
+    name: str
+    version: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class Task:
     name: str
     command: tuple[str, ...]
@@ -18,6 +24,7 @@ class Task:
     inputs: tuple[str, ...]
     outputs: tuple[str, ...]
     env: tuple[str, ...]
+    tools: tuple[Tool, ...] = ()
 
 
 def workspace_path(root: Path, relative: str) -> Path:
@@ -42,9 +49,13 @@ def strings(task, field, data, *, required=False):
     if (not isinstance(value, list) or (required and not value)
             or any(not isinstance(item, str) or not item or '\x00' in item for item in value)):
         raise ConfigError(f'{task}.{field} must be a list of nonempty strings')
-    if field != 'command' and len(set(value)) != len(value):
+    if field not in {'command', 'version'} and len(set(value)) != len(value):
         raise ConfigError(f'{task}.{field} contains duplicate entries')
     return tuple(value)
+
+
+def expand_python(command):
+    return (sys.executable, *command[1:]) if command[0] == '{python}' else command
 
 
 def load_config(path: Path):
@@ -52,21 +63,32 @@ def load_config(path: Path):
     with path.open('rb') as file:
         document = tomllib.load(file)
     tables = document.get('tasks')
-    if set(document) != {'tasks'} or not isinstance(tables, dict) or not tables:
+    if set(document) - {'tasks', 'tools'} or not isinstance(tables, dict) or not tables:
         raise ConfigError('Expected at least one [tasks.NAME] table')
+
+    definitions = document.get('tools', {})
+    if not isinstance(definitions, dict):
+        raise ConfigError('Expected [tools.NAME] tables')
+    tools = {}
+    for name, table in definitions.items():
+        if not re.fullmatch(r'[A-Za-z0-9_-]+', name) or not isinstance(table, dict) or set(table) != {'version'}:
+            raise ConfigError(f'Invalid tool definition: {name!r}; expected a version command')
+        tools[name] = Tool(name, expand_python(strings(name, 'version', table, required=True)))
 
     tasks = {}
     owners = {}
     for name, table in tables.items():
         if not re.fullmatch(r'[A-Za-z0-9_-]+', name) or not isinstance(table, dict):
             raise ConfigError(f'Invalid task: {name!r}')
-        if extras := set(table) - {'command', 'deps', 'inputs', 'outputs', 'env'}:
+        if extras := set(table) - {'command', 'deps', 'inputs', 'outputs', 'env', 'tools'}:
             raise ConfigError(f'{name}: unknown fields {", ".join(sorted(extras))}')
-        command = strings(name, 'command', table, required=True)
-        if command[0] == '{python}':
-            command = (sys.executable, *command[1:])
+        command = expand_python(strings(name, 'command', table, required=True))
+        tool_names = strings(name, 'tools', table)
+        if unknown := set(tool_names) - tools.keys():
+            raise ConfigError(f'{name}: unknown tools {", ".join(sorted(unknown))}')
         task = Task(name, command, strings(name, 'deps', table), strings(name, 'inputs', table),
-                    strings(name, 'outputs', table, required=True), strings(name, 'env', table))
+                    strings(name, 'outputs', table, required=True), strings(name, 'env', table),
+                    tuple(tools[tool] for tool in tool_names))
         for relative in task.inputs + task.outputs:
             workspace_path(root, relative)
         for output in task.outputs:
