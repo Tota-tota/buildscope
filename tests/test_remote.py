@@ -1,14 +1,17 @@
 import secrets
+import shutil
+import sys
 import tempfile
 import threading
 import unittest
 from http.client import HTTPConnection
+from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from buildscope.cache_server import CacheServer
 from buildscope.config import ConfigError, load_config
-from buildscope.engine import read_records, run
+from buildscope.engine import read_records, run, signature
 from buildscope.remote import RemoteCache, RemoteError, digest, encoded
 
 
@@ -131,3 +134,22 @@ class RemoteTests(unittest.TestCase):
             load_config(self.workspace('local-dep', CONFIG.replace('shared = true', '', 1)) / 'buildscope.toml')
         with self.assertRaisesRegex(ConfigError, 'requires HTTPS'):
             RemoteCache('http://cache.example.test', 'example', self.read_token)
+
+    def test_portable_key_ignores_install_path_but_checks_executable_bytes(self):
+        keys = []
+        for machine in ('machine-a', 'machine-b'):
+            root = self.workspace(machine)
+            folder = root / 'tools'
+            folder.mkdir()
+            binary = folder / Path(sys.executable).name
+            shutil.copy2(sys.executable, binary)
+            _, tasks = load_config(root / 'buildscope.toml')
+            task = replace(tasks['part'], command=(str(binary), *tasks['part'].command[1:]))
+            versions = {'python': {'command': [str(binary), '--version'], 'executable': str(binary), 'version': 'fixture'}}
+            key = self.writer.key(task.name, signature(task, root, {}, {}, versions))
+            keys.append(key)
+        self.assertEqual(*keys)
+        with binary.open('ab') as stream:
+            stream.write(b'changed in test fixture')
+        different = self.writer.key(task.name, signature(task, root, {}, {}, versions))
+        self.assertNotEqual(keys[0], different)

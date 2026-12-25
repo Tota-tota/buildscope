@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+import stat
 import tempfile
 from http.client import HTTPException
 from pathlib import Path
@@ -100,6 +101,8 @@ class RemoteCache:
             raise RemoteError('manifest differs from the declared output list')
         if any(outputs.get(name) != checksum for name, checksum in present.items()):
             raise RemoteError('existing output differs; remote result will not replace it')
+        if any(stat.S_IMODE(workspace_path(root, name).stat().st_mode) & 0o777 != modes[name] for name in present):
+            raise RemoteError('existing output mode differs; remote result will not replace it')
         missing = [name for name in task.outputs if name not in present]
         for name in missing:
             target = workspace_path(root, name)
