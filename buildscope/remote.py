@@ -49,7 +49,7 @@ def manifest(data, key):
 
 
 class RemoteCache:
-    def __init__(self, url, namespace, token, *, read_only=False):
+    def __init__(self, url, namespace, token, *, read_only=False, project=None):
         address = urlsplit(url)
         loopback_http = address.scheme == 'http' and address.hostname in {'127.0.0.1', '::1'}
         if (not (address.scheme == 'https' or loopback_http) or not address.hostname
@@ -60,6 +60,9 @@ class RemoteCache:
         if not token or not re.fullmatch(r'[!-~]{1,512}', token):
             raise ConfigError('Set BUILDSCOPE_CACHE_TOKEN to the cache credential')
         self.url = url.rstrip('/')
+        if project is not None and not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,62}', project):
+            raise ConfigError('Invalid cache project name')
+        self.prefix = '/v1' if project is None else f'/v2/projects/{project}'
         self.namespace = namespace
         self.token = token
         self.read_only = read_only
@@ -73,22 +76,37 @@ class RemoteCache:
             raise RemoteError('invalid cache object address')
         if data is not None and len(data) > LIMITS[kind]:
             raise RemoteError(f'{kind} object exceeds cache size limit')
-        request = Request(f'{self.url}/v1/{kind}/{identity}', data=data,
+        return self.exchange(f'/{kind}/{identity}', kind, LIMITS[kind], data=data, method='GET' if data is None else 'PUT')
+
+    def exchange(self, path, kind, limit, *, data=None, method='GET'):
+        request = Request(f'{self.url}{self.prefix}{path}', data=data,
                           headers={'Authorization': f'Bearer {self.token}', 'Content-Type': 'application/octet-stream'},
-                          method='GET' if data is None else 'PUT')
+                          method=method)
         try:
             with self.opener.open(request, timeout=3) as response:
-                body = response.read(LIMITS[kind] + 1)
+                body = response.read(limit + 1)
         except HTTPError as error:
             with error:
-                if error.code == 404 and data is None:
+                if error.code == 404 and method == 'GET':
                     return None
                 raise RemoteError(f'HTTP {error.code} for {kind}') from error
         except (URLError, OSError, HTTPException) as error:
             raise RemoteError(f'cache transport failed: {error}') from error
-        if len(body) > LIMITS[kind]:
+        if len(body) > limit:
             raise RemoteError(f'{kind} response exceeds cache size limit')
         return body
+
+    def management(self, action, *, apply=False):
+        if action not in {'metrics', 'gc'} or not self.prefix.startswith('/v2/') or (apply and action != 'gc'):
+            raise ConfigError('Management requires a scoped project and a valid action')
+        body = self.exchange(f'/{action}', action, 16 * 1024, data=b'' if apply else None,
+                             method='POST' if apply else 'GET')
+        if body is None:
+            raise RemoteError('cache management endpoint not found')
+        try:
+            return json.loads(body)
+        except (ValueError, RecursionError) as error:
+            raise RemoteError('invalid management response') from error
 
     def restore(self, root, artifacts, task, signature, present):
         key = self.key(task.name, signature)
