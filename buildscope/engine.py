@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import platform
+import stat
 import shutil
 import sqlite3
 import subprocess
@@ -16,7 +17,7 @@ from pathlib import Path
 from .artifacts import Artifacts
 from .config import ConfigError, plan, workspace_path
 from .report import BuildReport, write_report
-from .remote import RemoteError
+from .remote import HEX, RemoteError
 
 
 def digest(value):
@@ -97,7 +98,11 @@ def signature(task, root, dependencies, env, versions, timing=None):
     return current
 
 
-def differences(before, current, outputs):
+def output_modes(root, outputs):
+    return {item: stat.S_IMODE(workspace_path(root, item).stat().st_mode) & 0o777 for item in outputs}
+
+
+def differences(before, current, outputs, modes=()):
     if before is None:
         return ['no successful result in cache']
     previous = before['signature']
@@ -122,6 +127,8 @@ def differences(before, current, outputs):
             reasons.append(f'output missing: {key}')
         elif outputs[key] != value:
             reasons.append(f'output changed: {key}')
+        elif key in modes and key in before.get('modes', {}) and modes[key] != before['modes'][key]:
+            reasons.append(f'output mode changed: {key}')
     return reasons
 
 
@@ -132,9 +139,34 @@ def state_path(root: Path):
     return path
 
 
+def read_result(data):
+    try:
+        record = json.loads(data)
+        signature = record['signature']
+        outputs = record['outputs']
+        if (not isinstance(signature, dict) or not isinstance(outputs, dict) or not outputs
+                or not all(field in signature for field in ('command', 'executable', 'declared_outputs'))
+                or not isinstance(signature['declared_outputs'], list)
+                or set(signature['declared_outputs']) != outputs.keys()
+                or not all(isinstance(signature.get(field), dict) for field in ('inputs', 'dependencies', 'environment'))
+                or not isinstance(signature.get('tools', {}), dict)
+                or any(not isinstance(tool, dict) or 'version' not in tool for tool in signature.get('tools', {}).values())
+                or any(not isinstance(checksum, str) or not HEX.fullmatch(checksum) for checksum in outputs.values())):
+            return None
+        if 'modes' in record:
+            modes = record['modes']
+            if (not isinstance(modes, dict) or modes.keys() != outputs.keys()
+                    or any(type(mode) is not int or not 0 <= mode <= 0o777 for mode in modes.values())):
+                return None
+        return record
+    except (ValueError, TypeError, KeyError, RecursionError):
+        return None
+
+
 def records(db, namespace):
-    return {name: json.loads(data) for name, data in db.execute(
-        'SELECT task, data FROM results WHERE config = ?', (namespace,))}
+    return {name: parsed for name, data in db.execute(
+        'SELECT task, data FROM results WHERE config = ?', (namespace,))
+            if (parsed := read_result(data)) is not None}
 
 
 @contextmanager
@@ -169,7 +201,12 @@ def garbage_collect(root, *, apply=False):
     def scan(db):
         table = db.execute("SELECT 1 FROM sqlite_master WHERE name = 'results'").fetchone()
         rows = db.execute('SELECT data FROM results') if table else ()
-        live = {digest for (value,) in rows for digest in json.loads(value)['outputs'].values()}
+        live = set()
+        for (value,) in rows:
+            result = read_result(value)
+            if result is None:
+                raise ConfigError('Local cache metadata is invalid; cleanup stopped. Rebuild affected tasks first.')
+            live.update(result['outputs'].values())
         entries = [(entry, entry.stat().st_size) for entry in artifacts.unreferenced(live)]
         if apply:
             for entry, _ in entries:
@@ -200,9 +237,10 @@ def explain(root, tasks, targets, namespace):
             try:
                 current = signature(task, root, saved, env, versions)
                 outputs = hashes(root, task.outputs)
-                missing = artifacts.candidates(saved.get(name), current, outputs)
+                modes = output_modes(root, outputs)
+                missing = artifacts.candidates(saved.get(name), current, outputs, modes)
                 reasons = ([f'can restore missing output: {item}' for item in missing]
-                           if missing else differences(saved.get(name), current, outputs))
+                           if missing else differences(saved.get(name), current, outputs, modes))
             except (ConfigError, OSError) as error:
                 reasons = [str(error)]
         if reasons:
@@ -271,8 +309,9 @@ def run(root, tasks, targets, namespace, *, jobs, force, timeout, emit=print, re
                     try:
                         current = signature(task, root, done, env, versions, timing)
                         outputs = hashes(root, task.outputs, timing=timing)
-                        reasons = ['forced rebuild'] if force else differences(saved.get(name), current, outputs)
-                        missing = [] if force else artifacts.candidates(saved.get(name), current, outputs)
+                        modes = output_modes(root, outputs)
+                        reasons = ['forced rebuild'] if force else differences(saved.get(name), current, outputs, modes)
+                        missing = [] if force else artifacts.candidates(saved.get(name), current, outputs, modes)
                     except (ConfigError, OSError, RuntimeError) as error:
                         errors.append(f'{name}: {error}')
                         report.record(name, 'failed', started, timing=timing)

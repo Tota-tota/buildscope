@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -244,6 +245,41 @@ outputs = ["a.out"]
         self.assertEqual(order[-1], 'bundle')
         with self.assertRaises(FileExistsError):
             generate(workspace, layers=1, width=1, delay_ms=0, input_kib=1)
+
+    def test_invalid_cache_metadata_rebuilds_and_gc_refuses_to_delete(self):
+        tasks = self.configure()
+        self.assertTrue(self.build(tasks)[0])
+        before = sorted((self.root / '.buildscope' / 'blobs').iterdir())
+        with transaction(self.root) as db:
+            db.execute("UPDATE results SET data = ? WHERE task = 'a'", ('{"signature":{}',))
+        with self.assertRaisesRegex(ConfigError, 'metadata is invalid'):
+            garbage_collect(self.root, apply=True)
+        self.assertEqual(sorted((self.root / '.buildscope' / 'blobs').iterdir()), before)
+        self.assertIn('no successful result', explain(self.root, tasks, ['a'], self.file.name)['a'][0])
+        success, log = self.build(tasks)
+        self.assertTrue(success, log)
+        self.assertIn('[RUN] a', log)
+        self.assertIn('0 executed, 3 cached', self.build(tasks)[1])
+
+    def test_output_mode_change_invalidates_the_cache(self):
+        self.write('task.py', """import os, sys
+from pathlib import Path
+dest = Path(sys.argv[2])
+if dest.exists():
+    os.chmod(dest, 0o644)
+dest.write_bytes(Path(sys.argv[1]).read_bytes().upper())
+os.chmod(dest, 0o644)
+""")
+        tasks = self.configure()
+        target = self.root / 'a.out'
+        self.assertTrue(self.build(tasks, target='a')[0])
+        self.addCleanup(lambda: target.chmod(0o644) if target.exists() else None)
+        os.chmod(target, 0o444)
+        self.assertIn('output mode changed: a.out', explain(self.root, tasks, ['a'], self.file.name)['a'])
+        success, log = self.build(tasks, target='a')
+        self.assertTrue(success, log)
+        self.assertIn('[RUN] a: output mode changed', log)
+        self.assertIn('[HIT] a', self.build(tasks, target='a')[1])
 
 
 if __name__ == '__main__':

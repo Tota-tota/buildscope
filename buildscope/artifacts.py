@@ -61,11 +61,13 @@ class Artifacts:
                 self.copy(original, blob, checksum)
         return modes
 
-    def candidates(self, before, current, outputs):
+    def candidates(self, before, current, outputs, modes):
         if before is None or before['signature'] != current or 'modes' not in before:
             return []
         expected = before['outputs']
         if any(expected.get(item) != value for item, value in outputs.items()):
+            return []
+        if any(before['modes'].get(item) != mode for item, mode in modes.items()):
             return []
         missing = [item for item in expected if item not in outputs]
         if all(self.blob(expected[item]).is_file() for item in missing):
