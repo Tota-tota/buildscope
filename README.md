@@ -2,7 +2,7 @@
 
 BuildScope — инкрементальный сборщик для явно заданного графа задач. Он запускает независимые шаги параллельно, сохраняет результаты и объясняет, почему задача берётся из кэша или выполняется снова.
 
-[Демо, таймлайн и замеры](https://github.com/Tota-tota/buildscope/releases/latest) · [Проверки Windows и Linux](https://github.com/Tota-tota/buildscope/actions/workflows/verify.yml) · [План развития](ROADMAP.md) · [MIT](LICENSE)
+[Демо, таймлайн и замеры](https://github.com/Tota-tota/buildscope/releases/latest) · [Проверки Windows и Linux](https://github.com/Tota-tota/buildscope/actions/workflows/verify.yml) · [План развития](ROADMAP.md) · [Аудит](AUDIT.md) · [MIT](LICENSE)
 
 ## BuildScope собирает свой релиз
 
@@ -33,9 +33,7 @@ python demo.py --report buildscope-trace.json
 
 В `buildscope-trace.json` видно, когда задачи начали и закончили работу. В поле `critical_path` — самая длинная по наблюдаемой длительности цепочка зависимостей. В неё не входит ожидание свободного воркера, поэтому итоговое время сборки может быть больше. Для замера `python benchmark.py` запускает восемь независимых задач с искусственным ожиданием. Это проверка параллельного выполнения, а скорость на реальном проекте зависит от его графа и нагрузки.
 
-## Общий кэш между машинами
-
-### Нагрузочная диагностика
+## Нагрузочная диагностика
 
 ```text
 python generate_graph.py load-graph --layers 10 --width 10 --delay-ms 20
@@ -50,7 +48,7 @@ python -m buildscope -f load-graph/buildscope.toml run bundle -j 4 --report load
 
 `timing_totals` суммирует значения по задачам. Ожидания разных задач могут перекрываться, поэтому их сумма может превышать `elapsed_us`. `planning_us` измеряет выбор и упорядочивание задач цели после загрузки конфигурации. У заблокированных задач `timing` равен `null`.
 
-## Общий кэш с изоляцией проектов
+## Общий кэш между машинами
 
 Финальное демо запускается через `python demo_remote.py`. Оно создаёт проекты Alpha и Beta, показывает получение готового архива, отказ по чужому ключу, локальную сборку при переполнении кэша, отказ от повреждённого объекта и очистку с просмотром результата.
 

@@ -1,5 +1,7 @@
 import os
 import secrets
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -93,3 +95,22 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(sum(outcomes), 1)
         stats = self.client('beta', self.policies['beta'].read_token).management('metrics')
         self.assertEqual((stats['stored_bytes'], stats['quota_rejected']), (5, 1))
+
+    def test_management_cli_outputs_json_and_enforces_credentials(self):
+        args = [sys.executable, '-m', 'buildscope', 'cache-admin']
+        options = ['--remote', self.url, '--cache-project', 'alpha']
+
+        def command(action, token, *flags):
+            return subprocess.run([*args, action, *options, *flags],
+                                  env={**os.environ, 'BUILDSCOPE_CACHE_TOKEN': token},
+                                  capture_output=True, text=True, timeout=10)
+
+        denied = command('gc', self.policies['alpha'].read_token, '--apply')
+        self.assertEqual(denied.returncode, 2)
+        self.assertIn('HTTP 403', denied.stderr)
+        preview = command('gc', self.admin)
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertIn('"applied":false', preview.stdout)
+        applied = command('gc', self.admin, '--apply')
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.assertIn('"applied":true', applied.stdout)
