@@ -17,8 +17,8 @@ target.write_bytes(('\\n'.join(digests) + '\\n').encode())
 
 
 def generate(directory, *, layers, width, delay_ms, input_kib):
-    if not 1 <= layers <= 5000 or not 1 <= width <= 5000 or layers * width > 10_000:
-        raise ValueError('Choose 1–10,000 tasks with positive layers and width')
+    if not 1 <= layers <= 5000 or not 1 <= width <= 256 or layers * width > 10_000:
+        raise ValueError('Choose 1–5000 layers, width 1–256, and at most 10,000 layer tasks')
     if not 0 <= delay_ms <= 1000 or not 1 <= input_kib <= 4096:
         raise ValueError('Use delay 0–1000 ms and input size 1–4096 KiB')
     directory.mkdir(parents=True)
