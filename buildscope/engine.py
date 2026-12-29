@@ -6,6 +6,9 @@ import platform
 import shutil
 import sqlite3
 import subprocess
+from collections import defaultdict
+from heapq import heappop, heappush
+from time import perf_counter_ns
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -21,7 +24,17 @@ def digest(value):
     return hashlib.sha256(encoded).hexdigest()
 
 
-def hashes(root, paths, *, required=False):
+def file_hash(path, timing):
+    started = perf_counter_ns()
+    try:
+        with path.open('rb') as stream:
+            return hashlib.file_digest(stream, 'sha256').hexdigest()
+    finally:
+        if timing is not None:
+            timing['hashing_us'] += (perf_counter_ns() - started) // 1_000
+
+
+def hashes(root, paths, *, required=False, timing=None):
     result = {}
     for item in paths:
         path = workspace_path(root, item)
@@ -29,8 +42,7 @@ def hashes(root, paths, *, required=False):
             if required:
                 raise ConfigError(f'Missing file: {item}')
             continue
-        with path.open('rb') as stream:
-            result[item] = hashlib.file_digest(stream, 'sha256').hexdigest()
+        result[item] = file_hash(path, timing)
     return result
 
 
@@ -61,11 +73,11 @@ def probe_tools(root, tasks, order, env):
     return versions
 
 
-def signature(task, root, dependencies, env, versions):
+def signature(task, root, dependencies, env, versions, timing=None):
     current = {
         'command': [*task.command], 'executable': executable_path(task.command[0], root, env),
         'declared_outputs': [*task.outputs],
-        'inputs': hashes(root, task.inputs, required=True),
+        'inputs': hashes(root, task.inputs, required=True, timing=timing),
         'dependencies': {name: digest(dependencies[name]) for name in task.deps},
         'environment': {name: digest(env.get(name)) for name in task.env},
     }
@@ -73,8 +85,7 @@ def signature(task, root, dependencies, env, versions):
         current['tools'] = {tool.name: versions[tool.name] for tool in task.tools}
     if task.shared:
         def binary_identity(path):
-            with Path(path).open('rb') as executable:
-                return hashlib.file_digest(executable, 'sha256').hexdigest()
+            return file_hash(Path(path), timing)
 
         current['platform'] = [platform.system(), platform.machine(), *platform.libc_ver()]
         # Only executable locations are normalized. Arguments and version text must be stable.
@@ -200,54 +211,76 @@ def explain(root, tasks, targets, namespace):
     return report
 
 
-def execute(task, root, env, timeout, current, executable):
+def execute(task, root, env, timeout, current, executable, timing):
     completed = subprocess.run((executable, *task.command[1:]), cwd=root, env=env, shell=False, check=False,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                errors='replace', timeout=timeout)
     if completed.returncode:
         raise ConfigError(f'exit {completed.returncode}\n{completed.stdout.rstrip()}')
     try:
-        if hashes(root, task.inputs, required=True) != current['inputs']:
+        if hashes(root, task.inputs, required=True, timing=timing) != current['inputs']:
             raise ConfigError('Declared inputs changed while the task was running')
-        return hashes(root, task.outputs, required=True), completed.stdout.rstrip()
+        return hashes(root, task.outputs, required=True, timing=timing), completed.stdout.rstrip()
     except ConfigError as error:
         raise ConfigError(f'{error}\n{completed.stdout.rstrip()}'.rstrip()) from error
 
 
 def run(root, tasks, targets, namespace, *, jobs, force, timeout, emit=print, report_path=None, remote=None):
+    report = BuildReport()
     names = plan(tasks, targets)
+    report.planning_us = report.now()
     env = dict(os.environ)
     done, active, errors = {}, {}, []
     executed = cached = restored = remote_hits = 0
     artifacts = Artifacts(root)
-    report = BuildReport()
+    index = {name: position for position, name in enumerate(names)}
+    counts = {name: len(tasks[name].deps) for name in names}
+    consumers = defaultdict(list)
+    ready = []
+    ready_at = {}
+    for name in names:
+        for dep in tasks[name].deps:
+            consumers[dep].append(name)
+        if not counts[name]:
+            heappush(ready, (index[name], name))
+
+    def finish(name, result):
+        done[name] = result
+        finished = report.now()
+        for consumer in consumers[name]:
+            counts[consumer] -= 1
+            if not counts[consumer]:
+                ready_at[consumer] = finished
+                heappush(ready, (index[consumer], consumer))
+
     with transaction(root) as db, ThreadPoolExecutor(max_workers=jobs) as pool:
         saved = records(db, namespace)
         versions = probe_tools(root, tasks, names, env)
         remaining = dict.fromkeys(names)
+        scheduled_at = report.now()
         while remaining or active:
             if not errors:
-                for name in tuple(remaining):
-                    if len(active) >= jobs:
-                        break
+                while ready and len(active) < jobs:
+                    _, name = heappop(ready)
                     task = tasks[name]
-                    if not all(dep in done for dep in task.deps):
-                        continue
                     del remaining[name]
                     started = report.now()
+                    available = ready_at.get(name, scheduled_at)
+                    timing = {'dependency_wait_us': available - scheduled_at,
+                              'worker_wait_us': started - available, 'hashing_us': 0}
                     try:
-                        current = signature(task, root, done, env, versions)
-                        outputs = hashes(root, task.outputs)
+                        current = signature(task, root, done, env, versions, timing)
+                        outputs = hashes(root, task.outputs, timing=timing)
                         reasons = ['forced rebuild'] if force else differences(saved.get(name), current, outputs)
                         missing = [] if force else artifacts.candidates(saved.get(name), current, outputs)
                     except (ConfigError, OSError, RuntimeError) as error:
                         errors.append(f'{name}: {error}')
-                        report.record(name, 'failed', started)
+                        report.record(name, 'failed', started, timing=timing)
                         break
                     if not reasons:
-                        done[name] = saved[name]
+                        finish(name, saved[name])
                         cached += 1
-                        report.record(name, 'cached', started)
+                        report.record(name, 'cached', started, timing=timing)
                         emit(f'[HIT] {name}')
                         continue
                     if missing:
@@ -256,9 +289,9 @@ def run(root, tasks, targets, namespace, *, jobs, force, timeout, emit=print, re
                         except (ConfigError, OSError) as error:
                             reasons.append(f'restore unavailable: {error}')
                         else:
-                            done[name] = saved[name]
+                            finish(name, saved[name])
                             restored += 1
-                            report.record(name, 'restored', started, reasons)
+                            report.record(name, 'restored', started, reasons, timing)
                             emit(f'[RESTORE] {name}: {", ".join(missing)}')
                             continue
                     if remote and task.shared and not force:
@@ -268,35 +301,35 @@ def run(root, tasks, targets, namespace, *, jobs, force, timeout, emit=print, re
                             emit(f'[REMOTE REJECT] {name}: {error}')
                         else:
                             if result is not None:
-                                done[name] = result
+                                finish(name, result)
                                 db.execute('INSERT OR REPLACE INTO results VALUES (?, ?, ?)',
                                            (namespace, name, json.dumps(result)))
                                 remote_hits += 1
-                                report.record(name, 'remote-hit', started, reasons)
+                                report.record(name, 'remote-hit', started, reasons, timing)
                                 emit(f'[REMOTE HIT] {name}')
                                 continue
                     emit(f'[RUN] {name}: {"; ".join(reasons)}')
                     db.execute('DELETE FROM results WHERE config = ? AND task = ?', (namespace, name))
                     executable = executable_path(task.command[0], root, env) if task.shared else current['executable']
-                    future = pool.submit(execute, task, root, env, timeout, current, executable)
-                    active[future] = (name, current, started, reasons)
+                    future = pool.submit(execute, task, root, env, timeout, current, executable, timing)
+                    active[future] = (name, current, started, reasons, timing)
                     executed += 1
             if active:
                 completed, _ = wait(active, return_when=FIRST_COMPLETED)
                 for future in sorted(completed, key=lambda item: active[item][0]):
-                    name, current, started, reasons = active.pop(future)
+                    name, current, started, reasons, timing = active.pop(future)
                     try:
                         outputs, messages = future.result()
                         modes = artifacts.save(outputs)
                     except (ConfigError, OSError, subprocess.TimeoutExpired) as error:
                         errors.append(f'{name}: {error}')
-                        report.record(name, 'failed', started, reasons)
+                        report.record(name, 'failed', started, reasons, timing)
                         continue
                     if messages:
                         emit(f'[{name}] {messages}')
                     result = {'signature': current, 'outputs': outputs, 'modes': modes}
-                    done[name] = result
-                    report.record(name, 'executed', started, reasons)
+                    report.record(name, 'executed', started, reasons, timing)
+                    finish(name, result)
                     db.execute('INSERT INTO results VALUES (?, ?, ?)', (namespace, name, json.dumps(result)))
                     if remote and tasks[name].shared:
                         try:

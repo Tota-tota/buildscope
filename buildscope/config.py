@@ -106,17 +106,26 @@ def load_config(path: Path):
         if any(parent.as_posix() in owners for parent in Path(output).parents):
             raise ConfigError(f'{output}: output paths overlap')
     order = plan(tasks, tuple(tasks))
-    ancestors = {}
     for name in order:
         task = tasks[name]
         if task.shared and any(not tasks[dep].shared for dep in task.deps):
             raise ConfigError(f'{name}: every dependency of a shared task must also be shared')
-        ancestors[name] = set(task.deps).union(*(ancestors[dep] for dep in task.deps))
+        required = set()
         for item in task.inputs:
             identity = workspace_path(root, item).resolve().relative_to(root).as_posix().casefold()
             producer = owners.get(identity)
-            if producer is not None and producer not in ancestors[name]:
-                raise ConfigError(f'{name}: input {item} requires a dependency on {producer}')
+            if producer is not None and producer not in task.deps:
+                required.add(producer)
+        visited = set()
+        pending = list(task.deps)
+        while required and pending:
+            dep = pending.pop()
+            if dep not in visited:
+                visited.add(dep)
+                required.discard(dep)
+                pending.extend(tasks[dep].deps)
+        if required:
+            raise ConfigError(f'{name}: generated input requires a dependency on {min(required)}')
     return root, tasks
 
 
@@ -127,23 +136,29 @@ def plan(tasks, targets):
     trail = []
     order = []
 
-    def visit(name):
-        if name in complete:
-            return
-        if name in visiting:
-            cycle = trail[trail.index(name):] + [name]
-            raise ConfigError('Dependency cycle: ' + ' -> '.join(cycle))
+    def enter(name):
         if name not in tasks:
             raise ConfigError(f'Unknown task: {name}')
         visiting.add(name)
         trail.append(name)
-        for dependency in tasks[name].deps:
-            visit(dependency)
-        trail.pop()
-        visiting.remove(name)
-        complete.add(name)
-        order.append(name)
+        return name, iter(tasks[name].deps)
 
     for name in targets:
-        visit(name)
+        if name in complete:
+            continue
+        stack = [enter(name)]
+        while stack:
+            current, deps = stack[-1]
+            dependency = next(deps, None)
+            if dependency is None:
+                stack.pop()
+                trail.pop()
+                visiting.remove(current)
+                complete.add(current)
+                order.append(current)
+            elif dependency in visiting:
+                cycle = trail[trail.index(dependency):] + [dependency]
+                raise ConfigError('Dependency cycle: ' + ' -> '.join(cycle))
+            elif dependency not in complete:
+                stack.append(enter(dependency))
     return order

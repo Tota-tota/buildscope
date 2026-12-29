@@ -12,26 +12,35 @@ class BuildReport:
     def __init__(self):
         self.start = perf_counter_ns()
         self.entries = {}
+        self.planning_us = 0
 
     def now(self):
         return (perf_counter_ns() - self.start) // 1_000
 
-    def record(self, task, status, start, reasons=()):
+    def record(self, task, status, start, reasons=(), timing=None):
         self.entries[task] = {'status': status, 'start_us': start, 'duration_us': self.now() - start,
-                              'reasons': list(reasons)}
+                              'reasons': list(reasons), 'timing': timing}
 
     def data(self, order, tasks):
-        chains = {}
+        costs, parents = {}, {}
         events = []
         slots = []
         elapsed = self.now()
         for name in order:
             entry = self.entries[name]
-            ancestors = [chains[dep] for dep in tasks[name].deps]
-            length, chain = max(ancestors, key=lambda pair: pair[0], default=(0, []))
+            parent = max(tasks[name].deps, key=costs.__getitem__, default=None)
             own = entry['duration_us'] if entry['status'] in {'executed', 'restored', 'remote-hit'} else 0
-            chains[name] = (length + own, [*chain, name] if own else chain)
-        duration, chain = max(chains.values(), key=lambda pair: pair[0], default=(0, []))
+            costs[name] = (costs[parent] if parent is not None else 0) + own
+            parents[name] = (parent, own)
+        tail = max(costs, key=costs.__getitem__, default=None)
+        duration = costs.get(tail, 0)
+        chain = []
+        while tail is not None:
+            parent, own = parents[tail]
+            if own:
+                chain.append(tail)
+            tail = parent
+        chain.reverse()
         intervals = sorted(((name, self.entries[name]) for name in order
                             if self.entries[name]['status'] in {'executed', 'restored', 'remote-hit', 'failed'}),
                            key=lambda item: item[1]['start_us'])
@@ -45,7 +54,10 @@ class BuildReport:
                 slots[lane] = end
             events.append({'name': name, 'cat': entry['status'], 'ph': 'X', 'ts': start,
                            'dur': entry['duration_us'], 'pid': 1, 'tid': lane + 1})
-        return {'schema_version': 1, 'elapsed_us': elapsed,
+        totals = {field: sum((entry['timing'] or {}).get(field, 0) for entry in self.entries.values())
+                  for field in ('dependency_wait_us', 'worker_wait_us', 'hashing_us')}
+        return {'schema_version': 2, 'elapsed_us': elapsed, 'planning_us': self.planning_us,
+                'timing_totals': totals,
                 'critical_path': {'tasks': chain, 'duration_us': duration},
                 'tasks': [{'task': name, 'dependencies': list(tasks[name].deps), **self.entries[name]} for name in order],
                 'traceEvents': events}

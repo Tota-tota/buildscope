@@ -166,11 +166,17 @@ outputs = ["a.out"]
         success, log = self.build(tasks, report=destination)
         self.assertTrue(success, log)
         data = json.loads(destination.read_text(encoding='utf-8'))
-        self.assertEqual(data['schema_version'], 1)
+        self.assertEqual(data['schema_version'], 2)
         self.assertEqual([entry['status'] for entry in data['tasks']], ['executed'] * 3)
         self.assertEqual(len(data['traceEvents']), 3)
         self.assertEqual(data['critical_path']['tasks'][-1], 'bundle')
         entries = {entry['task']: entry for entry in data['tasks']}
+        self.assertEqual(entries['a']['timing']['dependency_wait_us'], 0)
+        self.assertGreater(entries['bundle']['timing']['dependency_wait_us'], 0)
+        self.assertGreater(data['timing_totals']['hashing_us'], 0)
+        self.assertTrue(self.build(tasks, jobs=1, force=True, report=destination)[0])
+        serial = json.loads(destination.read_text(encoding='utf-8'))
+        self.assertGreater(serial['tasks'][1]['timing']['worker_wait_us'], 0)
         for dep in ('a', 'b'):
             self.assertLessEqual(entries[dep]['start_us'] + entries[dep]['duration_us'], entries['bundle']['start_us'])
         self.assertLessEqual(data['critical_path']['duration_us'], data['elapsed_us'])
