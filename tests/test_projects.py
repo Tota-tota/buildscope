@@ -3,6 +3,7 @@ import secrets
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from buildscope.cache_server import CacheServer
@@ -76,3 +77,19 @@ class ProjectTests(unittest.TestCase):
     def test_credentials_cannot_be_reused_across_projects(self):
         with self.assertRaisesRegex(ConfigError, 'distinct'):
             validate({'alpha': self.policies['alpha'], 'beta': self.policies['alpha']}, self.admin)
+
+    def test_concurrent_writes_cannot_exceed_project_quota(self):
+        def upload(payload):
+            client = self.client('beta', self.policies['beta'].write_token)
+            try:
+                client.request('blobs', digest(payload), payload)
+            except RemoteError as error:
+                self.assertIn('507', str(error))
+                return False
+            return True
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(upload, (b'first', b'other')))
+        self.assertEqual(sum(outcomes), 1)
+        stats = self.client('beta', self.policies['beta'].read_token).management('metrics')
+        self.assertEqual((stats['stored_bytes'], stats['quota_rejected']), (5, 1))

@@ -18,7 +18,7 @@ class CacheServer(ThreadingHTTPServer):
             validate(projects, admin_token)
         elif not write_token or not re.fullmatch(r'[!-~]{1,512}', write_token):
             raise ConfigError('Set BUILDSCOPE_CACHE_TOKEN to a nonempty cache credential')
-        if read_token is not None and not re.fullmatch(r'[!-~]{1,512}', read_token):
+        if projects is None and read_token is not None and not re.fullmatch(r'[!-~]{1,512}', read_token):
             raise ConfigError('Invalid BUILDSCOPE_CACHE_READ_TOKEN')
         self.directory = Path(directory).resolve()
         self.directory.mkdir(parents=True, exist_ok=True)
