@@ -7,6 +7,7 @@ from unittest.mock import patch
 from buildscope.config import ConfigError, load_config, plan
 from buildscope.engine import explain, garbage_collect, read_records, run, transaction
 from buildscope.report import report_path
+from generate_graph import generate
 
 
 CONFIG = '''
@@ -232,6 +233,17 @@ outputs = ["a.out"]
     def test_undeclared_tool_is_rejected(self):
         with self.assertRaisesRegex(ConfigError, 'unknown tools missing'):
             self.configure(CONFIG.replace('[tasks.a]', '[tasks.a]\ntools = ["missing"]'))
+
+    def test_generated_deep_graph_plans_without_recursion(self):
+        workspace = self.root / 'load'
+        count = generate(workspace, layers=1500, width=1, delay_ms=0, input_kib=1)
+        _, tasks = load_config(workspace / 'buildscope.toml')
+        order = plan(tasks, ['bundle'])
+        self.assertEqual(len(order), count)
+        self.assertEqual(order[0], 'l0-n0')
+        self.assertEqual(order[-1], 'bundle')
+        with self.assertRaises(FileExistsError):
+            generate(workspace, layers=1, width=1, delay_ms=0, input_kib=1)
 
 
 if __name__ == '__main__':
